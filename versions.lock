@@ -1,0 +1,4 @@
+AgenticPD pinned backend versions
+=================================
+OpenROAD-flow-scripts : e35c9b1f3717fd81ad604d1f8673360b8254edc4 (third_party/ submodule)
+OpenROAD              : v2.0-21737 (built from the ORFS commit above)

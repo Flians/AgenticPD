@@ -1,0 +1,263 @@
+# Documentation-grounded PD knowledge graph.
+#
+# Each edge is a causal relation between a stage-level action (usually one
+# tunable knob) and its metric / downstream effects, distilled from the ORFS
+# variable documentation and the packaged search-space notes. Edges carry the
+# stage they belong to (`global` = cross-stage); retrieval filters by stage
+# and ranks by similarity to the current stage condition (see graph.py).
+
+edges:
+  # ------------------------------------------------------------- floorplan --
+  - id: fp_util_congestion
+    stage: floorplan
+    source: CORE_UTILIZATION
+    relation: increases
+    target: routing_congestion
+    tags: [congestion, die_area, wns]
+    text: >-
+      Raising CORE_UTILIZATION shrinks the die and removes placement/routing
+      whitespace; past the design's congestion knee this produces global-route
+      congestion that no downstream stage recovers from (typical failure:
+      GRT congestion abort three stages later).
+
+  - id: fp_util_area_tradeoff
+    stage: floorplan
+    source: CORE_UTILIZATION
+    relation: decreases
+    target: wns_and_density
+    tags: [wns, area, wirelength]
+    text: >-
+      Lowering CORE_UTILIZATION grows the die: congestion pressure and WNS
+      improve, at the cost of area and slightly longer average wires. It is
+      the dominant area-vs-timing-vs-congestion lever in the space.
+
+  - id: fp_aspect_directional
+    stage: floorplan
+    source: CORE_ASPECT_RATIO
+    relation: redistributes
+    target: congestion_distribution
+    tags: [congestion, wirelength]
+    text: >-
+      Non-square aspect ratios lengthen one axis' average wires and shift
+      where congestion concentrates; useful when congestion is directional
+      rather than global.
+
+  - id: fp_margin_periphery
+    stage: floorplan
+    source: CORE_MARGIN
+    relation: increases
+    target: peripheral_routing_room
+    tags: [congestion, io]
+    text: >-
+      A larger core margin adds a whitespace ring between core and die,
+      buying edge routing and pin-access room without changing core density.
+
+  - id: fp_early_repair_unreliable
+    stage: floorplan
+    source: SETUP_SLACK_MARGIN
+    relation: risks
+    target: area_bloat
+    tags: [repair, area, timing_estimate]
+    text: >-
+      The floorplan-time repair pass sees timing estimated without placement
+      or parasitics; over-aggressive early margins buffer against phantom
+      violations and bloat area in ways that hurt real timing later.
+
+  # ------------------------------------------------------------- placement --
+  - id: pl_density_relief
+    stage: placement
+    source: PLACE_DENSITY_LB_ADDON
+    relation: decreases
+    target: congestion
+    tags: [congestion, wns, density]
+    text: >-
+      Lowering the density lower-bound addon spreads cells, relieving local
+      congestion and usually improving WNS; the knob is auto-clamped to the
+      legal range so it is the preferred density lever.
+
+  - id: pl_padding_valve
+    stage: placement
+    source: CELL_PAD_IN_SITES_GLOBAL_PLACEMENT
+    relation: increases
+    target: routability
+    tags: [congestion, wirelength, utilization]
+    text: >-
+      Global-placement cell padding reserves sites around each cell: a
+      congestion valve paid in effective utilization and wirelength.
+
+  - id: pl_timing_driven
+    stage: placement
+    source: GPL_TIMING_DRIVEN
+    relation: improves
+    target: wns_tns
+    tags: [wns, tns, critical_path]
+    text: >-
+      Timing-driven global placement reweights critical nets and is a direct
+      WNS/TNS driver; it should stay on unless isolating its effect.
+
+  - id: pl_slew_margin
+    stage: placement
+    source: SLEW_MARGIN
+    relation: trades
+    target: buffering_for_margin
+    tags: [repair, area, slew]
+    text: >-
+      A larger slew margin makes repair_design over-fix max-slew violations
+      with extra buffering: a cleaner handoff to CTS, bought with area and
+      congestion.
+
+  - id: pl_tns_shape
+    stage: placement
+    source: tns_wns_ratio
+    relation: indicates
+    target: which_lever_fits
+    tags: [diagnosis, tns, wns]
+    text: >-
+      A broad TNS distribution (TNS much larger than WNS times path count)
+      responds to density/padding knobs; a few dominant critical paths point
+      to timing-driven mode or an upstream floorplan fix instead.
+
+  # ------------------------------------------------------------------- cts --
+  - id: cts_cluster_size
+    stage: cts
+    source: CTS_CLUSTER_SIZE
+    relation: trades
+    target: buffers_vs_skew
+    tags: [skew, area, power, clock_tree]
+    text: >-
+      Larger clock clusters mean fewer leaf buffers (area/power down) but
+      more local skew; CTS_CLUSTER_DIAMETER is co-dominant for skew and
+      insertion delay.
+
+  - id: cts_cluster_diameter
+    stage: cts
+    source: CTS_CLUSTER_DIAMETER
+    relation: bounds
+    target: sink_spread_per_buffer
+    tags: [skew, clock_tree, insertion_delay]
+    text: >-
+      The cluster diameter caps how far apart sinks sharing a buffer may
+      sit: tighter diameters cut local skew and insertion-delay spread at
+      the cost of more buffers and clock wire.
+
+  - id: cts_repair_propagated
+    stage: cts
+    source: SETUP_SLACK_MARGIN
+    relation: improves
+    target: wns_post_cts
+    tags: [repair, wns, propagated_clock]
+    text: >-
+      The post-CTS repair pass is the first one that sees a propagated
+      (real) clock, making its setup margin the primary WNS lever at this
+      stage; earlier stages timed an ideal clock.
+
+  - id: cts_tns_effort
+    stage: cts
+    source: TNS_END_PERCENT
+    relation: extends
+    target: repair_depth
+    tags: [repair, tns, runtime]
+    text: >-
+      TNS_END_PERCENT sets how deep past the single worst path the repair
+      works into the TNS tail; more effort costs runtime and buffers.
+
+  - id: cts_hold_buffer_signal
+    stage: cts
+    source: hold_buffer_explosion
+    relation: indicates
+    target: tree_topology_mismatch
+    tags: [diagnosis, hold, clock_tree]
+    text: >-
+      A hold-buffer count above a few percent of all instances means repair
+      is fighting the clock tree; reshape the tree (cluster size/diameter)
+      before raising repair margins -- the buffers tax every later stage.
+
+  # --------------------------------------------------------------- routing --
+  - id: rt_gr_margin
+    stage: routing
+    source: GRT_SETUP_SLACK_MARGIN
+    relation: improves
+    target: post_route_wns
+    tags: [repair, wns, parasitics]
+    text: >-
+      The post-global-route repair pass works with real GR parasitics,
+      making its setup margin the strongest direct post-route WNS lever in
+      the routing stage.
+
+  - id: rt_tns_effort
+    stage: routing
+    source: GRT_TNS_END_PERCENT
+    relation: extends
+    target: repair_depth
+    tags: [repair, tns, runtime]
+    text: >-
+      Like its CTS counterpart, the GR-stage TNS effort works deeper into
+      the violation tail at a runtime cost.
+
+  - id: rt_drc_stall_upstream
+    stage: routing
+    source: drc_stall
+    relation: indicates
+    target: unroutable_configuration
+    tags: [diagnosis, drc, congestion]
+    text: >-
+      A detailed-route DRC count that stops decreasing across iterations
+      signals an unroutable configuration; the fix is upstream (utilization,
+      density, padding), not more routing-knob pressure.
+
+  - id: rt_congestion_abort_root
+    stage: routing
+    source: grt_congestion_abort
+    relation: roots_in
+    target: upstream_density
+    tags: [diagnosis, congestion, floorplan, placement]
+    text: >-
+      A global-route congestion abort is almost always rooted in floorplan
+      utilization or placement density chosen stages earlier; branching
+      upstream is cheaper than fighting it locally.
+
+  # ---------------------------------------------------------------- global --
+  - id: gl_compound_density
+    stage: global
+    source: utilization_plus_density
+    relation: compound
+    target: placement_slack
+    tags: [congestion, attribution]
+    text: >-
+      CORE_UTILIZATION, PLACE_DENSITY_LB_ADDON, and cell padding all consume
+      the same placement slack; moving several at once compounds the effect
+      and makes the outcome unattributable. Move one lever per proposal.
+
+  - id: gl_staged_repair
+    stage: global
+    source: repair_margins
+    relation: act_independently_at
+    target: fp_cts_gr
+    tags: [repair, staged_execution]
+    text: >-
+      SETUP_SLACK_MARGIN / TNS_END_PERCENT exist at floorplan, CTS, and
+      global route with independent per-stage values; staged execution (one
+      make call per stage) is what keeps them independent.
+
+  - id: gl_overfix_budget
+    stage: global
+    source: early_overfixing
+    relation: consumes
+    target: downstream_slack
+    tags: [repair, area, cross_stage]
+    text: >-
+      Slack over-fixed early is paid in area and congestion that later
+      stages inherit; a stage-local improvement that shrinks downstream
+      optimization room can degrade final QoR.
+
+  - id: gl_small_steps
+    stage: global
+    source: large_single_steps
+    relation: risk
+    target: branch_loss
+    tags: [search, attribution]
+    text: >-
+      A single-step move across more than half a knob's range frequently
+      lands outside the design's feasible region and costs the whole
+      downstream branch; smaller steps keep effects attributable and
+      recoverable.

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agenticpd"
+version = "0.1.0"
+description = "Multi-agent LLM tree search for OpenROAD physical-design parameter tuning"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "deepagents>=0.6.12",
+    "langchain-core>=0.3",
+    "langchain-openai>=0.2",
+    "pydantic>=2",
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+# Dense GraphRAG retrieval (default lexical retrieval has no extra deps).
+rag = ["sentence-transformers>=2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agenticpd"]

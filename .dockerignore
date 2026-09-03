@@ -1,0 +1,9 @@
+# keep the build context small: session outputs and git metadata are not
+# needed inside the image
+workspace/
+results/
+.git/
+**/__pycache__/
+*.pyc
+secrets/
+.env

@@ -1,0 +1,52 @@
+# AgenticPD compose file. Run from this directory:
+#
+#   cp .env.example .env         # fill in DASHSCOPE_API_KEY
+#   docker compose build         # ~1 h: compiles the pinned ORFS backend
+#   docker compose run --rm agenticpd                       # environment doctor
+#   docker compose run --rm agenticpd \
+#       python3 scripts/run_tree.py gcd ./designs/sky130hd/gcd/config.mk \
+#           gcd_sky130hd_tree_s1
+#
+# Session outputs persist on the host under ../workspace/sessions/.
+
+services:
+  # Reproduction service: the image exactly as built (pinned backend +
+  # installed AgenticPD package).
+  agenticpd:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: agenticpd:latest
+    environment:
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      # openroad -threads per backend run (ORFS would otherwise take all cores)
+      AGENTICPD_NUM_CORES: ${AGENTICPD_NUM_CORES:-8}
+    # Hard CPU cap for the whole container (sessions + backend).
+    cpus: ${AGENTICPD_CPUS:-16}
+    volumes:
+      - ../workspace:/AgenticPD/workspace
+    working_dir: /AgenticPD
+    command: python3 scripts/check_setup.py
+
+  # Development service: same image, but the agent layer (src/, scripts/,
+  # prompts, search spaces) is bind-mounted from the host. Because the
+  # package is installed editable (`pip install -e .`), host edits take
+  # effect immediately -- iterate on agents/prompts without ever rebuilding
+  # the 1 h backend layer.
+  dev:
+    image: agenticpd:latest
+    environment:
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      AGENTICPD_NUM_CORES: ${AGENTICPD_NUM_CORES:-8}
+    cpus: ${AGENTICPD_CPUS:-16}
+    volumes:
+      - ../workspace:/AgenticPD/workspace
+      - ../src:/AgenticPD/src
+      - ../scripts:/AgenticPD/scripts
+      - ../tests:/AgenticPD/tests
+    working_dir: /AgenticPD
+    stdin_open: true
+    tty: true
+    command: bash

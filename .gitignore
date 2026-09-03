@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+
+# never commit keys
+secrets/
+*.key
+.env
+
+# experiment outputs
+workspace/
+results/

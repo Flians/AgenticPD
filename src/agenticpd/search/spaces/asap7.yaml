@@ -1,0 +1,443 @@
+# AgenticPD — parameter search space for asap7
+# Timing-valued knobs (SETUP/HOLD_SLACK_MARGIN, ...) are passed verbatim to the
+# ORFS variables; values are interpreted in the platform library's time unit.
+# ===========================================================================
+# Built from a deep audit of OpenROAD src/*/README.md + ORFS flow/scripts at the
+# pinned version (see versions.lock at the repo root). One block per stage.
+#
+# FIELDS
+#   type        int | float | bool | enum
+#   min/max     inclusive bounds (int/float); `values` for enum
+#   default     starting value (ORFS/design default; may be overridden per design)
+#   mechanism   how the knob reaches ORFS:
+#                 env            -> ORFS make env var  KEY=value
+#                 args:<VAR>     -> composed into a free-form arg string; the runner
+#                                   MUST rebuild the whole string and re-add that
+#                                   VAR's defaults (see `compose_defaults` below)
+#                 tcl:fastroute  -> fastroute.tcl rewrite (AutoTuner _FR_* mechanism)
+#   orfs_var / flag   the env var written, or the OpenROAD flag it maps to
+#   applies_at  (repair knobs) which make stage/substep it is set for
+#   tier        1 = default live search space (highest impact)
+#               2 = extended, opt-in for deeper searches
+#               fixed = PDK-locked / must-stay-fixed; documented, never tuned
+#               ablation = on/off switch for ablation studies only
+#   wns_lever   (routing) true = changes timing directly/indirectly;
+#               false = DRC/runtime knob only (does NOT move post-route WNS)
+#
+# ARCHITECTURE REQUIREMENT: repair knobs (SETUP_SLACK_MARGIN / TNS_END_PERCENT /
+# HOLD_SLACK_MARGIN / CAP_MARGIN / SLEW_MARGIN) are read at floorplan, cts AND grt.
+# ORFS env vars are global to a make invocation, so per-stage independent values
+# REQUIRE staged execution: run each stage as its own make call with only that
+# stage's params set (see flow/orfs.py STAGE_GROUPS).
+#
+# NOT tuned (fairness): _SDC_CLK_PERIOD / target clock — it is the fixed objective,
+# set per design in constraint.sdc. Tuning it to flatter WNS is an unfair comparison.
+# ===========================================================================
+platform: asap7
+
+# Defaults that a *_ARGS override must re-add when composing (else you lose them):
+compose_defaults:
+  GLOBAL_PLACEMENT_ARGS: ""     # appended; nothing to preserve
+  GLOBAL_ROUTE_ARGS: "-congestion_iterations 30 -congestion_report_iter_step 5 -verbose"
+  CTS_ARGS: "-sink_clustering_enable -balance_levels"   # + the 5 env-driven CTS flags
+  DETAILED_ROUTE_ARGS: "-verbose 1 -drc_report_iter_step 5"
+  PLACE_PINS_ARGS: ""           # appended
+
+# ---------------------------------------------------------------------------
+# STAGE 1 — FLOORPLAN  (owns core geometry; FP-local timing repair is secondary)
+# ---------------------------------------------------------------------------
+floorplan:
+  CORE_UTILIZATION:
+    type: int
+    min: 15
+    max: 65
+    default: 40            # design-specific; see the design's config.mk
+    mechanism: env
+    tier: 1
+    note: Dominant area<->WNS<->congestion lever. Lower -> bigger die, better WNS, worse density.
+  CORE_ASPECT_RATIO:
+    type: float
+    min: 0.5
+    max: 1.5
+    default: 1.0
+    mechanism: env
+    tier: 1
+    note: Die aspect (h/w). Non-square shifts pin-to-cell WL and congestion distribution.
+  CORE_MARGIN:
+    type: int
+    min: 1
+    max: 8
+    default: 1            # um
+    mechanism: env
+    tier: 1
+    note: Core<->die whitespace ring; edge routing/pin room.
+  SETUP_SLACK_MARGIN:
+    type: float
+    min: -0.05
+    max: 0.20
+    default: 0.0
+    mechanism: env
+    applies_at: floorplan
+    tier: 2
+    note: FP pre-place setup repair. ONLY effective when REMOVE_ABC_BUFFERS!=1 (gcd yes; aes/ibex/jpeg bypass it).
+  TNS_END_PERCENT:
+    type: int
+    min: 20
+    max: 100
+    default: 100
+    mechanism: env
+    applies_at: floorplan
+    tier: 2
+    note: FP repair TNS effort vs runtime.
+  RESYNTH_TIMING_RECOVER:
+    type: bool
+    default: false
+    mechanism: env
+    tier: 2
+    note: ABC logic restructure for timing. Heavy runtime; can help stubborn WNS.
+  REMOVE_ABC_BUFFERS:
+    type: bool
+    default: false        # some design configs set 1
+    mechanism: env
+    tier: ablation
+    note: Strip synth buffers and re-buffer vs keep+repair. Changes the FP starting point.
+
+# ---------------------------------------------------------------------------
+# STAGE 2 — PLACEMENT  (global place density/flags + repair_design margins +
+#            detail place + pin placement). repair_timing does NOT run here.
+# ---------------------------------------------------------------------------
+placement:
+  PLACE_DENSITY_LB_ADDON:
+    type: float
+    min: 0.0
+    max: 0.5
+    default: 0.0          # design-specific; see config.mk
+    mechanism: env
+    tier: 1
+    note: Preferred density knob (auto-clamped legal). Lower -> congestion relief/better WNS.
+  GPL_TIMING_DRIVEN:
+    type: bool
+    default: true
+    mechanism: env
+    tier: 1
+    note: Timing-driven GP net reweighting. Direct WNS/TNS driver; keep on.
+  CELL_PAD_IN_SITES_GLOBAL_PLACEMENT:
+    type: int
+    min: 0
+    max: 4
+    default: 0
+    mechanism: env
+    tier: 1
+    note: GP cell padding. Congestion/routability vs WL/WNS.
+  SLEW_MARGIN:
+    type: float
+    min: 0
+    max: 20
+    default: 0            # percent; repair_design over-fix
+    mechanism: env
+    applies_at: placement
+    tier: 1
+    note: repair_design max-slew over-fix -> extra buffering -> WNS margin vs area/congestion.
+  CAP_MARGIN:
+    type: float
+    min: 0
+    max: 20
+    default: 0
+    mechanism: env
+    applies_at: placement
+    tier: 2
+    note: repair_design max-cap over-fix. Same tradeoff as SLEW_MARGIN.
+  PLACE_DENSITY:
+    type: float
+    min: 0.45
+    max: 0.85
+    default: 0.60
+    mechanism: env
+    tier: 2
+    note: Raw target density. Use only if NOT sweeping PLACE_DENSITY_LB_ADDON (keep <=0.90).
+  GPL_ROUTABILITY_DRIVEN:
+    type: bool
+    default: true
+    mechanism: env
+    tier: 2
+    note: RUDY cell inflation in congested tiles. Keep on; toggle for congestion studies.
+  CELL_PAD_IN_SITES_DETAIL_PLACEMENT:
+    type: int
+    min: 0
+    max: 4
+    default: 0
+    mechanism: env
+    tier: 2
+    note: Detail-placement padding. Congestion/DRC vs WL.
+  ENABLE_DPO:
+    type: bool
+    default: true
+    mechanism: env
+    tier: 2
+    note: improve_placement detail optimizer. HPWL/WNS polish; off = faster.
+  GP_OVERFLOW:
+    type: float
+    min: 0.05
+    max: 0.15
+    default: 0.10
+    mechanism: args:GLOBAL_PLACEMENT_ARGS
+    flag: -overflow
+    tier: 2
+    note: GP termination overflow. Lower -> better legalization/WL, longer runtime.
+  GP_TD_NET_WEIGHT_MAX:
+    type: float
+    min: 3
+    max: 10
+    default: 5
+    mechanism: args:GLOBAL_PLACEMENT_ARGS
+    flag: -timing_driven_net_weight_max
+    tier: 2
+    note: Max multiplier on most-critical nets in TD-GP. Higher -> harder pull on WNS-critical nets.
+  IO_PLACER_H:
+    type: enum
+    values: [M4, M6]
+    default: M4
+    mechanism: env
+    tier: 2
+    note: Horizontal pin layer (place stage). Pin-access congestion / IO-path WNS.
+  IO_PLACER_V:
+    type: enum
+    values: [M5, M7]
+    default: M5
+    mechanism: env
+    tier: 2
+    note: Vertical pin layer.
+  PLACE_PINS_MIN_DISTANCE:
+    type: int
+    min: 1
+    max: 6
+    default: 2            # tracks
+    mechanism: args:PLACE_PINS_ARGS
+    flag: -min_distance (+ -min_distance_in_tracks)
+    tier: 2
+    note: Pin spread in tracks. Helps wide-IO designs (e.g. aes) pin-access congestion.
+
+# ---------------------------------------------------------------------------
+# STAGE 3 — CTS  (clock tree synthesis + post-CTS repair_timing)
+# ---------------------------------------------------------------------------
+cts:
+  CTS_CLUSTER_SIZE:
+    type: int
+    min: 10
+    max: 80
+    default: 50           # ORFS default; some design configs override
+    mechanism: env
+    tier: 1
+    note: Max sinks/cluster. Larger -> fewer leaf buffers/area, more local skew.
+  CTS_CLUSTER_DIAMETER:
+    type: int
+    min: 20
+    max: 120              # um
+    default: 20           # ORFS default; some design configs override
+    mechanism: env
+    tier: 1
+    note: Max cluster diameter. Co-dominant with CLUSTER_SIZE for skew/insertion delay.
+  SETUP_SLACK_MARGIN:
+    type: float
+    min: -0.20
+    max: 0.30
+    default: 0.0
+    mechanism: env
+    applies_at: cts
+    tier: 1
+    note: Post-CTS setup repair (propagated clock). Primary WNS lever at CTS.
+  TNS_END_PERCENT:
+    type: int
+    min: 5
+    max: 100
+    default: 100
+    mechanism: env
+    applies_at: cts
+    tier: 1
+    note: Post-CTS repair TNS effort vs runtime.
+  CTS_SINK_BUF_MAX_CAP_DERATE:
+    type: float
+    min: 0.01
+    max: 1.0
+    default: 0.01
+    mechanism: args:CTS_ARGS
+    flag: -sink_buffer_max_cap_derate
+    tier: 2
+    note: Strongest buffer-strength/slew lever. Small -> strong buffers (better skew/slew, more area).
+  CTS_CLUSTERING_EXPONENT:
+    type: int
+    min: 2
+    max: 8
+    default: 4
+    mechanism: args:CTS_ARGS
+    flag: -clustering_exponent
+    tier: 2
+    note: CKMeans compactness -> skew distribution.
+  HOLD_SLACK_MARGIN:
+    type: float
+    min: -0.10
+    max: 0.10
+    default: 0.0
+    mechanism: env
+    applies_at: cts
+    tier: 2
+    note: Post-CTS hold repair. Negative reduces hold buffering (area/congestion).
+  CTS_BUF_DISTANCE:
+    type: float
+    min: 60
+    max: 300              # um
+    default: 0            # unset -> full-LUT algorithm; setting it switches to simplified algo
+    mechanism: env
+    tier: 2
+    note: Max spacing before inserting a buffer. Smaller -> more buffers/better slew, more area.
+  SKIP_CTS_REPAIR_TIMING:
+    type: bool
+    default: false
+    mechanism: env
+    tier: ablation
+    note: Skip ALL post-CTS timing repair. Huge runtime save, big WNS/TNS regression. Ablation only.
+
+# ---------------------------------------------------------------------------
+# STAGE 4 — ROUTING  (GR, plus DRT + 6_report signoff for the reported incumbent /
+#                     --dr-every-node; WNS read after GR during the search)
+#   Post-route WNS is set ONLY by the GR-substep repair (repair_design/repair_timing
+#   at global_route) + indirectly by routed parasitics. Detailed routing does NO
+#   timing repair. Knobs tagged wns_lever accordingly.
+# ---------------------------------------------------------------------------
+routing:
+  # --- WNS levers (GR-substep repair, applied at the grt make call) ---
+  GRT_SETUP_SLACK_MARGIN:
+    type: float
+    min: -0.10
+    max: 0.30
+    default: 0.0
+    mechanism: env
+    orfs_var: SETUP_SLACK_MARGIN     # set only for the grt stage's make call
+    applies_at: grt_substep
+    tier: 1
+    wns_lever: true
+    note: Post-GR setup repair with real GR parasitics -- strongest direct post-route WNS lever.
+  GRT_TNS_END_PERCENT:
+    type: int
+    min: 5
+    max: 100
+    default: 100
+    mechanism: env
+    orfs_var: TNS_END_PERCENT
+    applies_at: grt_substep
+    tier: 1
+    wns_lever: true
+    note: Post-GR repair TNS effort vs runtime.
+  FR_LAYER_ADJUST:
+    type: float
+    min: 0.10
+    max: 0.40
+    default: 0.25
+    mechanism: tcl:fastroute
+    flag: set_global_routing_layer_adjustment
+    tier: 1
+    wns_lever: true       # indirect: congestion<->detour<->routed WNS; also gates DRT feasibility
+    note: Layer capacity de-rate via fastroute.tcl rewrite. THE only routing-side geometry knob. (ROUTING_LAYER_ADJUSTMENT env var is DEAD on asap7 because FASTROUTE_TCL is set.)
+  GRT_HOLD_SLACK_MARGIN:
+    type: float
+    min: -0.05
+    max: 0.15
+    default: 0.0
+    mechanism: env
+    orfs_var: HOLD_SLACK_MARGIN
+    applies_at: grt_substep
+    tier: 2
+    wns_lever: true
+    note: Post-GR hold repair. Keep small to avoid congestion.
+  GRT_CAP_MARGIN:
+    type: float
+    min: 0
+    max: 20
+    default: 0
+    mechanism: env
+    orfs_var: CAP_MARGIN
+    applies_at: grt_substep
+    tier: 2
+    wns_lever: true
+    note: GR repair_design max-cap over-fix. Indirect WNS guard against routed cap.
+  CRITICAL_NETS_PERCENTAGE:
+    type: int
+    min: 0
+    max: 40
+    default: 0
+    mechanism: args:GLOBAL_ROUTE_ARGS
+    flag: -critical_nets_percentage
+    tier: 2
+    wns_lever: true       # indirect: prioritizes worst-slack nets -> fewer detours on them
+    note: Under-explored. Gives worst-slack nets GR routing priority.
+  # --- DRC / convergence / runtime knobs (do NOT move WNS) ---
+  DETAILED_ROUTE_END_ITERATION:
+    type: int
+    min: 48
+    max: 64
+    default: 64
+    mechanism: env
+    tier: fixed           # held at 64 for valid signoff; tune only for runtime studies
+    wns_lever: false
+    note: Max DRT iterations. DRC convergence vs runtime. NOT a WNS lever (DRT does no timing repair).
+  CONGESTION_ITERATIONS:
+    type: int
+    min: 20
+    max: 50
+    default: 30
+    mechanism: args:GLOBAL_ROUTE_ARGS
+    flag: -congestion_iterations
+    tier: 2
+    wns_lever: false
+    note: GR overflow removal effort -> cleaner DRT handoff / DRC convergence vs GR runtime.
+  OR_SEED:
+    type: int
+    min: 0
+    max: 2147483647
+    default: -1           # off
+    mechanism: env
+    tier: 2
+    wns_lever: false
+    note: DRT reroute-net reorder seed. Routing-variance / reproducibility study only.
+  OR_K:
+    type: int
+    min: 0
+    max: 3
+    default: 0
+    mechanism: env
+    tier: 2
+    wns_lever: false
+    note: DRT reorder effort (#swaps = k*|rerouteNets|). DRC vs runtime.
+
+  # --- switches that must stay FIXED for WNS-optimization runs ---
+  SKIP_INCREMENTAL_REPAIR:
+    type: bool
+    default: false        # MUST stay 0 or all routing WNS optimization vanishes
+    mechanism: env
+    tier: ablation
+    note: Master switch for the GR-substep repair block. Expose only as an ablation.
+  RECOVER_POWER:
+    type: int
+    min: 0
+    max: 100
+    default: 0            # any >0 trades away WNS/TNS -- keep 0 for WNS runs
+    mechanism: env
+    tier: fixed
+    note: Downsizes positive-slack paths for power. A WNS anti-lever; hold at 0 until post-closure power phase.
+
+# ---------------------------------------------------------------------------
+# DISABLED / PDK-LOCKED — documented so they are never silently added.
+# ---------------------------------------------------------------------------
+disabled:
+  ROUTING_LAYER_ADJUSTMENT:
+    reason: DEAD on asap7. FASTROUTE_TCL is set so the env-var branch is never taken. Use FR_LAYER_ADJUST (tcl:fastroute) instead; tuning this variable is a no-op.
+  MIN_ROUTING_LAYER / MAX_ROUTING_LAYER / MIN_CLK_ROUTING_LAYER:
+    reason: PDK/stackup layer-name enums (M2 / M7 / ...). Hold fixed.
+  PLACE_SITE / MAKE_TRACKS / TAPCELL_TCL distance / PDN straps:
+    reason: PDK-calibrated (site, track grid, well-tie spacing, power straps). Changing risks DRC/EM/IR violations; only via replacing whole platform tcl.
+  RCX_RULES / RCX_RC_CORNER:
+    reason: Signoff extraction deck (defines the reported WNS). PDK-fixed, single tt corner.
+  MACRO_* / RTLMP_*:
+    reason: Macro-placement knobs. Inert on macro-free asap7 stdcell designs.
+  CTS_BUF_LIST / CTS_LIB_NAME / DONT_USE_CELLS:
+    reason: Library/PDK-bound cell names. If buffer-palette tuning is wanted, encode as an asap7-specific categorical, isolated from any cross-PDK space.
